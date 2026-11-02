@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEventLoop, QTimer
 
@@ -32,6 +33,45 @@ def pump_until(predicate, timeout=5):
 
 
 class IsolationTests(unittest.TestCase):
+    def test_paired_tune_prompt_precedes_start_and_cancel_starts_nothing(self):
+        window = Window(refresh_ports=False)
+        self.addCleanup(window.close)
+        window.settings = Mock()
+        window.settings.value.return_value = "v012"
+        window.ports.addItem("Test adapter", {"port": "COM_TEST", "identity": "test"})
+        window.ports.setCurrentIndex(1)
+        with (
+            patch("scg_logger.ui.QInputDialog.getText", return_value=(" v013 ", True)) as prompt,
+            patch.object(window.paired, "start") as start,
+        ):
+            window.begin_paired()
+            start.assert_called_once_with("v013")
+            window.settings.setValue.assert_called_once_with("last_tune_version", "v013")
+            start.reset_mock()
+            prompt.return_value = ("", False)
+            window.begin_paired()
+            start.assert_not_called()
+
+    def test_saved_export_passes_tune_and_cancel_does_not_export(self):
+        window = Window(refresh_ports=False)
+        self.addCleanup(window.close)
+        window.settings = Mock()
+        window.settings.value.return_value = "v012"
+        with (
+            patch("scg_logger.ui.QFileDialog.getOpenFileName", return_value=("log.sqlite", "")),
+            patch("scg_logger.ui.QFileDialog.getSaveFileName", return_value=("log.csv", "")),
+            patch("scg_logger.ui.QInputDialog.getText", return_value=(" v012 ", True)) as prompt,
+            patch.object(window.helper, "start") as start,
+        ):
+            window.export()
+            start.assert_called_once_with(
+                ["export", "log.sqlite", "log.csv", "--tune-version", "v012"]
+            )
+            start.reset_mock()
+            prompt.return_value = ("", False)
+            window.export()
+            start.assert_not_called()
+
     def test_stuck_child_is_killed_without_blocking_event_loop(self):
         s = Supervisor(deadline=0.3)
         messages, pulses, ended = [], [], []

@@ -27,7 +27,24 @@ This is a source release; there is no standalone installer yet. The app receives
 data only. It does not change controller settings, run calibration, or write to
 an ECU. RPM logging is not enabled; the purple RPM wire can stay disconnected.
 
+## Record with VCM Scanner
+
+Connect VCM Scanner to the vehicle, select the SCG adapter here, then use
+**Start both** (`Ctrl+Shift+R`). **Stop both & export** (`Ctrl+Shift+E`) saves
+the Scanner HPL, SCG database, both CSVs, and a timing manifest in one new folder.
+The shortcuts work while SCG Logger has focus. Save and close the previous
+Scanner log before starting another paired session.
+
+See [paired recording](docs/paired-recording.md) for setup, recovery, timing
+limits, and the VCM filename-dialog workaround.
+
 ## Recordings
+
+Start both asks for the tune version before recording, such as `v012`.
+The paired folder name, session manifest and SCG CSV retain that label; stopping
+and exporting uses it automatically. Exporting a saved session separately asks
+at export time. The previous label is suggested, so check it for each session.
+Leave it blank if unknown. This is an owner-entered label, not ECU verification.
 
 Sessions are saved in `sessions/` beside the source checkout. A package installed
 outside a checkout uses `%LOCALAPPDATA%\SCG Logger\sessions` instead. The window

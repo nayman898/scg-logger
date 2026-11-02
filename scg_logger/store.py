@@ -141,7 +141,7 @@ def open_session(database, readonly=True):
             time.sleep(delays[attempt])
 
 
-def export_csv(database, destination):
+def export_csv(database, destination, *, tune_version=""):
     """Consistent SQLite snapshot; crash-safe replacement, blanks for missing values."""
     database, destination = Path(database).resolve(), Path(destination).resolve()
     protected = {database, Path(str(database) + "-wal"), Path(str(database) + "-shm")}
@@ -177,13 +177,17 @@ def export_csv(database, destination):
                     "commanded_wgdc_pct",
                     "quality",
                     "session_finalized",
+                    "tune_version",
                 ]
             )
             for row in db.execute(
                 "SELECT utc,elapsed_s,source,connection,lambda,afr,boost_psi,wgdc_pct,quality FROM samples ORDER BY id"
             ):
                 w.writerow(
-                    [format(v, ".9g") if isinstance(v, float) else v for v in (*row, finalized)]
+                    [
+                        format(v, ".9g") if isinstance(v, float) else v
+                        for v in (*row, finalized, tune_version.strip())
+                    ]
                 )
             f.flush()
             os.fsync(f.fileno())

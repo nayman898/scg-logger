@@ -64,6 +64,23 @@ class ProtocolTests(unittest.TestCase):
 
 
 class StorageTests(unittest.TestCase):
+    def test_tune_label_survives_csv_quoting_without_changing_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.sqlite"
+            session = Session(path, {})
+            session.append(0, 1, CAPTURED, ScgDecoder().feed(CAPTURED))
+            session.close()
+            before = path.read_bytes()
+            output = Path(tmp) / "log.csv"
+            export_csv(path, output, tune_version=' v012, "idle" ')
+            with output.open(newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(rows[0]["tune_version"], 'v012, "idle"')
+            self.assertEqual(path.read_bytes(), before)
+            export_csv(path, output)
+            with output.open(newline="", encoding="utf-8") as f:
+                self.assertEqual(next(csv.DictReader(f))["tune_version"], "")
+
     def test_failed_export_preserves_destination_and_removes_partial_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.sqlite"

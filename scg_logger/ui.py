@@ -8,14 +8,15 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QPlainTextEdit,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .paired import PairedSession
 from .paths import default_session_directory
 from .supervisor import Supervisor
 
@@ -90,12 +92,13 @@ class Window(QMainWindow):
         self.last_sample = 0
         self.last_plot_count = -1
         self.session = None
+        self.settings = QSettings("SCG Logger", "SCG Logger")
         self.worker = Supervisor(self, max_restarts=2)
         self.worker.message.connect(self.message)
         self.worker.ended.connect(self.finished)
         self.helper = Supervisor(self, deadline=30)
         self.helper.message.connect(self.helper_message)
-        self.helper.ended.connect(lambda _: self.refresh.setEnabled(True))
+        self.helper.ended.connect(lambda _: self.paired_changed())
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -117,10 +120,21 @@ class Window(QMainWindow):
         self.demo.clicked.connect(lambda: self.begin(True))
         self.stop = QPushButton("Stop && save")
         self.stop.setEnabled(False)
-        self.stop.clicked.connect(self.worker.stop)
+        self.stop.clicked.connect(self.stop_session)
         for widget in (self.ports, self.refresh, self.start, self.demo, self.stop):
             controls.addWidget(widget)
         layout.addLayout(controls)
+        paired_controls = QHBoxLayout()
+        self.start_both = QPushButton("Start both · Ctrl+Shift+R")
+        self.start_both.clicked.connect(self.begin_paired)
+        self.stop_both = QPushButton("Stop both && export · Ctrl+Shift+E")
+        self.stop_both.clicked.connect(lambda: self.paired.stop())
+        self.stop_both.setEnabled(False)
+        self.open_folder = QPushButton("Open session folder")
+        self.open_folder.clicked.connect(self.show_session_folder)
+        for widget in (self.start_both, self.stop_both, self.open_folder):
+            paired_controls.addWidget(widget)
+        layout.addLayout(paired_controls)
         self.status = QLabel("Ready · Select a port to begin")
         self.status.setObjectName("status")
         layout.addWidget(self.status)
@@ -162,11 +176,22 @@ class Window(QMainWindow):
         self.tick.setInterval(200)
         self.tick.timeout.connect(self.stale)
         self.tick.start()
+        self.paired = PairedSession(self.worker, self.session_dir, self)
+        self.paired.record.connect(lambda path: self.begin(False, session_path=path))
+        self.paired.detail.connect(self.paired_detail)
+        self.paired.changed.connect(self.paired_changed)
+        for keys, callback in (
+            ("Ctrl+Shift+R", self.begin_paired),
+            ("Ctrl+Shift+E", self.paired.stop),
+        ):
+            shortcut = QShortcut(QKeySequence(keys), self)
+            shortcut.setContext(Qt.ApplicationShortcut)
+            shortcut.activated.connect(callback)
         if refresh_ports:
             self.list_ports()
 
     def list_ports(self):
-        if not self.helper.running():
+        if not self.helper.running() and not self.paired.active:
             self.refresh.setEnabled(False)
             self.helper.start(["ports"])
 
@@ -184,15 +209,71 @@ class Window(QMainWindow):
         elif data.get("detail"):
             self.log.appendPlainText(data["detail"])
 
-    def begin(self, demo):
-        if self.worker.running():
+    def begin_paired(self):
+        if self.paired.active or self.worker.running():
+            return
+        if self.ports.currentData() is None:
+            self.status.setText("Select the SCG-1 adapter first")
+            return
+        if self.helper.running():
+            self.log.appendPlainText("Wait for the current background task to finish.")
+            return
+        tune, accepted = QInputDialog.getText(
+            self,
+            "Tune version",
+            "Tune for this session (for example v012; blank if unknown):",
+            text=self.settings.value("last_tune_version", ""),
+        )
+        if not accepted:
+            return
+        self.settings.setValue("last_tune_version", tune.strip())
+        self.paired.start(tune.strip())
+
+    def paired_detail(self, detail):
+        self.log.appendPlainText(detail)
+        self.status.setText(detail)
+
+    def paired_changed(self):
+        active = self.paired.active
+        running = self.worker.running()
+        for button in (self.start, self.demo, self.start_both):
+            button.setEnabled(not active and not running)
+        self.ports.setEnabled(not active and not running)
+        self.refresh.setEnabled(not active and not self.helper.running())
+        self.stop_both.setEnabled(
+            active and self.paired.phase not in ("stopping", "exporting_vcm", "exporting_scg")
+        )
+        self.stop.setEnabled(self.stop_both.isEnabled() or (running and not active))
+        if active:
+            self.status.setText("PAIRED · " + self.paired.phase.replace("_", " "))
+
+    def stop_session(self):
+        if self.paired.active:
+            self.paired.stop()
+        else:
+            self.worker.stop()
+
+    def show_session_folder(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        folder = self.session.parent if self.session else self.session_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def begin(self, demo, *, session_path=None):
+        if self.worker.running() or (self.paired.active and session_path is None):
             return
         port = self.ports.currentData()
         if not demo and port is None:
             self.status.setText("Select the SCG-1 adapter first")
             return
         name = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
-        self.session = self.session_dir / (("demo-" if demo else "scg1-") + name + ".sqlite")
+        self.session = (
+            Path(session_path)
+            if session_path
+            else self.session_dir / (("demo-" if demo else "scg1-") + name + ".sqlite")
+        )
         args = ["worker", "--session", str(self.session)]
         args += ["--demo"] if demo else ["--port", port["port"], "--identity", port["identity"]]
         self.trend.points.clear()
@@ -200,6 +281,7 @@ class Window(QMainWindow):
         self.clear_values()
         self.path.setText(str(self.session))
         self.start.setEnabled(False)
+        self.start_both.setEnabled(False)
         self.demo.setEnabled(False)
         self.ports.setEnabled(False)
         self.stop.setEnabled(True)
@@ -251,6 +333,8 @@ class Window(QMainWindow):
             self.stats.setText(
                 f"{data['samples']:,} samples · {data.get('bytes', 0):,} bytes · {data.get('discarded', 0)} discarded framing bytes"
             )
+        if self.paired.active and self.paired.phase != "recording":
+            self.status.setText("PAIRED · " + self.paired.phase.replace("_", " "))
 
     def stale(self):
         if time.monotonic() - self.last_sample > 1:
@@ -270,11 +354,12 @@ class Window(QMainWindow):
             self.log.appendPlainText(
                 "Worker ended unexpectedly. Existing committed data can still be exported."
             )
+        self.paired_changed()
         if self.closing:
             QTimer.singleShot(0, self.close)
 
     def export(self):
-        if self.helper.running():
+        if self.helper.running() or self.paired.active:
             self.log.appendPlainText("Wait for the current background task to finish.")
             return
         source, _ = QFileDialog.getOpenFileName(
@@ -282,16 +367,28 @@ class Window(QMainWindow):
         )
         if not source:
             return
+        tune, accepted = QInputDialog.getText(
+            self,
+            "Tune version",
+            "Tune used for this log (for example v012; blank if unknown):",
+            text=self.settings.value("last_tune_version", ""),
+        )
+        if not accepted:
+            return
         dest, _ = QFileDialog.getSaveFileName(
             self, "Export CSV", str(Path(source).with_suffix(".csv")), "CSV (*.csv)"
         )
         if dest:
-            self.helper.start(["export", source, dest])
+            self.settings.setValue("last_tune_version", tune.strip())
+            self.helper.start(["export", source, dest, "--tune-version", tune.strip()])
 
     def closeEvent(self, event):
-        if self.worker.running() or self.helper.running():
+        if self.worker.running() or self.helper.running() or self.paired.active:
             self.closing = True
-            self.worker.stop()
+            if self.paired.active:
+                self.paired.stop()
+            else:
+                self.worker.stop()
             self.helper.stop()
             event.ignore()
             QTimer.singleShot(250, self.close)
@@ -300,7 +397,7 @@ class Window(QMainWindow):
 
 
 def create_app():
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet("""
         QWidget { background: #0b131f; color: #dfe9f5; font: 10pt 'Segoe UI'; }

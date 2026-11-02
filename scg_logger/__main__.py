@@ -21,6 +21,7 @@ def main():
     export = sub.add_parser("export")
     export.add_argument("session")
     export.add_argument("csv")
+    export.add_argument("--tune-version", default="", help="Owner-reported tune label")
     sub.add_parser("ports")
     args = parser.parse_args()
     if args.command == "worker":
@@ -30,7 +31,7 @@ def main():
     elif args.command == "export":
         from .store import export_csv
 
-        export_csv(args.session, args.csv)
+        export_csv(args.session, args.csv, tune_version=args.tune_version)
         print(json.dumps({"exported": args.csv}), flush=True)
     elif args.command == "ports":
         from .transport import available_ports
