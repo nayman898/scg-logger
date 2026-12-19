@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from .readiness import ChannelReadiness
 from .supervisor import Supervisor
 
 
@@ -42,6 +43,11 @@ class Bundle:
                 "vcm_csv": "vcm.csv",
             },
             "events": [],
+            "official_windows": [],
+            "channel_readiness": {
+                "state": "not_checked",
+                "evidence": "UI population pending; exported CSV audited after stopping",
+            },
         }
         self.event("created")
 
@@ -85,17 +91,29 @@ class ScannerBridge(Supervisor):
         self.timer.start()
 
 
+class ChannelProbe(ScannerBridge):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.deadline = 6
+
+
 class PairedSession(QObject):
     changed = Signal()
     detail = Signal(str)
     record = Signal(object)
 
-    def __init__(self, worker, root, parent=None, *, bridge=None, exporter=None):
+    def __init__(self, worker, root, parent=None, *, bridge=None, exporter=None, probe=None):
         super().__init__(parent)
         self.worker = worker
         self.root = root
         self.bridge = bridge or ScannerBridge(self)
         self.exporter = exporter or Supervisor(self, deadline=120)
+        self.probe = probe or ChannelProbe(self)
+        self.probe.message.connect(self.channel_message)
+        self.probe.ended.connect(self.channel_ended)
+        self.probe_timer = QTimer(self)
+        self.probe_timer.setInterval(2000)
+        self.probe_timer.timeout.connect(self.poll_channels)
         self.bridge.message.connect(self.scanner_message)
         self.bridge.ended.connect(self.scanner_ended)
         self.exporter.message.connect(self.export_message)
@@ -119,9 +137,21 @@ class PairedSession(QObject):
         self.scanner_stopped = False
         self.scg_started = False
         self.errors = []
+        self.channel_gate = None
+        self.readiness_summary = "Channels have not been checked"
+        self.probe_reply = None
+        self.readiness_deadline = 0
+        self.last_scg_valid = 0
+        self.audit_received = False
 
     def start(self, tune_version=""):
-        if self.active or self.worker.running() or self.bridge.running() or self.exporter.running():
+        if (
+            self.active
+            or self.worker.running()
+            or self.bridge.running()
+            or self.exporter.running()
+            or self.probe.running()
+        ):
             return
         if os.name != "nt":
             self.detail.emit("Paired recording requires Windows and VCM Scanner.")
@@ -132,6 +162,10 @@ class PairedSession(QObject):
         self.errors = []
         self.vcm_attempted = self.scanner_stopped = self.scg_started = False
         self.scanner_pid = None
+        self.channel_gate = None
+        self.last_scg_valid = 0
+        self.audit_received = False
+        self.readiness_summary = "Checking Scanner configuration"
         self.phase = "checking"
         self.changed.emit()
         self.command("check")
@@ -191,9 +225,11 @@ class PairedSession(QObject):
                 return
             try:
                 self.bundle = Bundle(self.root, self.tune_version)
+                self.channel_gate = ChannelReadiness(result.get("channel_names") or [])
+                self.bundle.data["expected_channels"] = self.channel_gate.expected
                 self.bundle.data["scanner_pid"] = self.scanner_pid
                 self.note("vcm_ready", **result)
-            except OSError as exc:
+            except (OSError, ValueError, TypeError) as exc:
                 self.fail(str(exc))
                 return
             self.phase = "starting_scg"
@@ -210,10 +246,13 @@ class PairedSession(QObject):
             elif not result.get("ok"):
                 self.stop()
             else:
-                self.phase = "recording"
-                self.bundle.data["status"] = "recording"
+                self.phase = "preparing"
+                self.bundle.data["status"] = "preparing"
                 self.note("recording_confirmed")
-                self.detail.emit("Recording both apps · " + str(self.bundle.folder))
+                self.detail.emit(
+                    "Capturing setup data; checking all VCM fields. No test window yet."
+                )
+                self.recheck_channels()
         elif action == "stop":
             # An unconfirmed stop must not be followed by save/export operations.
             self.scanner_stopped = bool(result.get("ok"))
@@ -223,6 +262,13 @@ class PairedSession(QObject):
         self.changed.emit()
 
     def scg_message(self, data):
+        age = data.get("sample_age_s", 0)
+        if (
+            (data.get("latest") or {}).get("quality") == "valid"
+            and isinstance(age, (int, float))
+            and 0 <= age < 1
+        ):
+            self.last_scg_valid = time.monotonic()
         if (
             self.active
             and self.phase == "starting_scg"
@@ -235,6 +281,113 @@ class PairedSession(QObject):
             self.vcm_attempted = True
             self.command("start")
             self.changed.emit()
+
+    def recheck_channels(self):
+        """Retry admission without touching either recording or its channel profile."""
+        if (
+            not self.active
+            or self.phase not in ("preparing", "readiness_blocked")
+            or self.probe.running()
+        ):
+            return
+        self.phase = "preparing"
+        self.channel_gate.streak = 0
+        self.readiness_deadline = time.monotonic() + 60
+        self.readiness_summary = "Capturing setup data; waiting for all channel values"
+        self.probe_timer.setInterval(2000)
+        self.probe_timer.start()
+        self.poll_channels()
+        self.changed.emit()
+
+    def poll_channels(self):
+        if not self.active or self.phase not in ("preparing", "recording"):
+            return
+        if self.phase == "preparing" and time.monotonic() >= self.readiness_deadline:
+            self.phase = "readiness_blocked"
+            self.probe_timer.stop()
+            self.bundle.data["channel_readiness"]["state"] = "blocked"
+            self.note("channel_readiness_timeout")
+            self.readiness_summary += (
+                " · Check limit reached; use Recheck channels after resolving it"
+            )
+            self.detail.emit(self.readiness_summary)
+            self.changed.emit()
+            return
+        if not self.probe.running():
+            self.probe_reply = None
+            self.probe.start(["-Action", "channels", "-ScannerId", str(self.scanner_pid)])
+
+    def channel_message(self, data):
+        if data.get("scanner_action") == "channels":
+            self.probe_reply = data
+
+    def close_official_window(self, reason):
+        windows = self.bundle.data["official_windows"]
+        if windows and "ended_utc" not in windows[-1]:
+            windows[-1].update(
+                ended_utc=utc_now(), ended_monotonic_s=time.monotonic(), ended_reason=reason
+            )
+            self.note("official_window_ended", reason=reason)
+
+    def channel_ended(self, code):
+        if not self.active or self.phase not in ("preparing", "recording"):
+            return
+        result = self.probe_reply or {}
+        try:
+            if code or not result.get("ok"):
+                raise ValueError(result.get("detail") or "Channel check unavailable")
+            channels = result.get("channels")
+            if not isinstance(channels, list) or any(not isinstance(c, dict) for c in channels):
+                raise ValueError("Channel check returned an invalid snapshot")
+            state = self.channel_gate.observe(channels)
+            scg_fresh = time.monotonic() - self.last_scg_valid < 3
+            if not scg_fresh:
+                self.channel_gate.streak = 0
+                state.update(ready=False, confirmations=0)
+            missing = ", ".join(state["missing"]) or "none"
+            issue = (
+                "Channel configuration changed"
+                if state["configuration_changed"]
+                else f"Missing: {missing}"
+                if state["missing"]
+                else "Waiting for fresh valid SCG data"
+                if not scg_fresh
+                else f"Confirming complete values: {state['confirmations']}/3"
+            )
+            self.bundle.data["channel_readiness"] = {
+                **state,
+                "state": "ready" if state["ready"] else "preparing",
+                "freshness": "VCM displayed values only; unchanged value age unverified",
+            }
+        except (ValueError, TypeError) as exc:
+            self.channel_gate.streak = 0
+            state = {"ready": False}
+            issue = str(exc)
+            self.bundle.data["channel_readiness"] = {"state": "preparing", "detail": issue}
+        if state["ready"]:
+            if self.phase != "recording":
+                self.phase = "recording"
+                self.bundle.data["status"] = "recording"
+                self.bundle.data["official_windows"].append(
+                    {"started_utc": utc_now(), "started_monotonic_s": time.monotonic()}
+                )
+                self.note("official_window_started", channel_count=len(self.channel_gate.expected))
+                self.detail.emit("All configured values present; official test window started")
+            self.readiness_summary = (
+                f"Ready · {len(self.channel_gate.expected)} fields present · "
+                "display freshness unverified; CSV checked after export"
+            )
+            self.probe_timer.setInterval(5000)
+        else:
+            if self.phase == "recording":
+                self.close_official_window(issue)
+                self.phase = "preparing"
+                self.bundle.data["status"] = "preparing"
+                self.readiness_deadline = time.monotonic() + 60
+                self.probe_timer.setInterval(2000)
+            self.readiness_summary = "Setup capture · " + issue
+            self.note("channel_check", detail=issue)
+        self.changed.emit()
 
     def fail(self, detail):
         self.errors.append(detail)
@@ -249,7 +402,11 @@ class PairedSession(QObject):
         ):
             return
         self.timer.stop()
+        self.probe_timer.stop()
+        if self.probe.running():
+            self.probe.stop()
         if self.bundle:
+            self.close_official_window("stop_requested")
             self.note("stop_requested")
         self.phase = "stopping"
         self.continue_stop()
@@ -277,7 +434,13 @@ class PairedSession(QObject):
         if self.phase == "stopping":
             if not self.bridge.running():
                 self.finish_stop()
-        elif self.phase in ("starting_scg", "starting_vcm", "recording"):
+        elif self.phase in (
+            "starting_scg",
+            "starting_vcm",
+            "preparing",
+            "readiness_blocked",
+            "recording",
+        ):
             self.fail("SCG recording ended; stopping the paired session.")
 
     def finish_stop(self):
@@ -303,6 +466,10 @@ class PairedSession(QObject):
                 "export",
                 str(source),
                 str(source.with_suffix(".csv")),
+                "--vcm-csv",
+                str(self.bundle.folder / "vcm.csv"),
+                "--expected-channels",
+                json.dumps(self.bundle.data.get("expected_channels", [])),
                 "--tune-version",
                 self.bundle.data["tune_version"],
             ]
@@ -314,15 +481,28 @@ class PairedSession(QObject):
             self.note("scg_exported", path=Path(data["exported"]).name)
         elif data.get("detail"):
             self.detail.emit(data["detail"])
+        if "vcm_audit" in data:
+            self.audit_received = True
+            self.bundle.data["vcm_csv_audit"] = data["vcm_audit"]
+            self.note("vcm_csv_audited", ok=bool(data["vcm_audit"].get("ok")))
+            if not data["vcm_audit"].get("ok"):
+                self.errors.append(
+                    "VCM CSV channel coverage is incomplete or could not be verified."
+                )
 
     def export_ended(self, code):
         if code:
             self.errors.append("SCG CSV export failed. The database can be exported later.")
+        if not self.audit_received:
+            self.errors.append("VCM CSV channel audit did not return a result.")
         self.complete()
 
     def complete(self):
         self.timer.stop()
+        self.probe_timer.stop()
         if self.bundle:
+            if not self.bundle.data["official_windows"]:
+                self.errors.append("No official test window: channel readiness was not confirmed.")
             files = self.bundle.data["files"]
             missing = [
                 name
@@ -337,6 +517,12 @@ class PairedSession(QObject):
             if self.errors:
                 self.bundle.data["status"] = "partial"
             self.detail.emit(f"Paired session {self.bundle.data['status']} · {self.bundle.folder}")
+        audit = self.bundle.data.get("vcm_csv_audit", {}) if self.bundle else {}
+        self.readiness_summary = (
+            "Stopped · exported VCM channel coverage verified"
+            if audit.get("ok") and not self.errors
+            else "Stopped · channel coverage incomplete or unverified; see session details"
+        )
         self.phase = "ready"
         self.active = False
         self.changed.emit()

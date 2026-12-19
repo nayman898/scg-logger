@@ -132,9 +132,15 @@ class Window(QMainWindow):
         self.stop_both.setEnabled(False)
         self.open_folder = QPushButton("Open session folder")
         self.open_folder.clicked.connect(self.show_session_folder)
-        for widget in (self.start_both, self.stop_both, self.open_folder):
+        self.recheck_channels = QPushButton("Recheck channels")
+        self.recheck_channels.setEnabled(False)
+        self.recheck_channels.clicked.connect(lambda: self.paired.recheck_channels())
+        for widget in (self.start_both, self.stop_both, self.recheck_channels, self.open_folder):
             paired_controls.addWidget(widget)
         layout.addLayout(paired_controls)
+        self.channel_status = QLabel("Paired readiness will be checked on the next Start both")
+        self.channel_status.setWordWrap(True)
+        layout.addWidget(self.channel_status)
         self.status = QLabel("Ready · Select a port to begin")
         self.status.setObjectName("status")
         layout.addWidget(self.status)
@@ -236,6 +242,12 @@ class Window(QMainWindow):
     def paired_changed(self):
         active = self.paired.active
         running = self.worker.running()
+        self.channel_status.setText(self.paired.readiness_summary)
+        self.recheck_channels.setEnabled(
+            active
+            and self.paired.phase in ("preparing", "readiness_blocked")
+            and not self.paired.probe.running()
+        )
         for button in (self.start, self.demo, self.start_both):
             button.setEnabled(not active and not running)
         self.ports.setEnabled(not active and not running)

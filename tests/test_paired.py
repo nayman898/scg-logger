@@ -28,6 +28,7 @@ class FakeProcess(QObject):
         self.busy = False
         self.calls = []
         self.stop_calls = 0
+        self.audit_result = {"ok": True, "rows": 10}
 
     def running(self):
         return self.busy
@@ -43,6 +44,13 @@ class FakeProcess(QObject):
     def finish(self, data=None, code=0):
         if data:
             self.message.emit(data)
+        if (
+            not code
+            and self.calls
+            and self.calls[-1][0] == "export"
+            and "--vcm-csv" in self.calls[-1]
+        ):
+            self.message.emit({"vcm_audit": self.audit_result})
         self.busy = False
         self.ended.emit(code)
 
@@ -52,10 +60,12 @@ class PairedTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.worker, self.bridge, self.exporter = [FakeProcess() for _ in range(3)]
+        self.probe = FakeProcess()
         self.pair = PairedSession(
-            self.worker, self.tmp.name, bridge=self.bridge, exporter=self.exporter
+            self.worker, self.tmp.name, bridge=self.bridge, exporter=self.exporter, probe=self.probe
         )
         self.addCleanup(self.pair.timer.stop)
+        self.addCleanup(self.pair.probe_timer.stop)
         self.recorded = []
         self.pair.record.connect(self.record)
 
@@ -74,6 +84,7 @@ class PairedTests(unittest.TestCase):
                 "scanner_action": action,
                 "ok": ok,
                 "scanner_pid": 123,
+                "channel_names": ["Engine RPM", "Idle Desired RPM"],
                 "detail": "" if ok else "Test failure",
             }
         )
@@ -83,6 +94,25 @@ class PairedTests(unittest.TestCase):
         self.reply("check")
         self.worker.message.emit({"latest": {"quality": "valid"}})
         self.reply("start")
+        self.admit()
+
+    def snapshot(self, missing=False):
+        if not self.probe.running():
+            self.pair.poll_channels()
+        self.probe.finish(
+            {
+                "scanner_action": "channels",
+                "ok": True,
+                "channels": [
+                    {"name": "Engine RPM", "value": "0 rpm"},
+                    {"name": "Idle Desired RPM", "value": "(null)" if missing else "944 rpm"},
+                ],
+            }
+        )
+
+    def admit(self):
+        for _ in range(3):
+            self.snapshot()
 
     def test_preflight_failure_never_opens_serial_or_stops_existing_vcm_log(self):
         self.start()
@@ -90,6 +120,77 @@ class PairedTests(unittest.TestCase):
         self.assertFalse(self.pair.active)
         self.assertEqual(self.recorded, [])
         self.assertEqual([call[1] for call in self.bridge.calls], ["check"])
+
+    def test_missing_field_blocks_official_window_without_restarting_recorders(self):
+        self.start()
+        self.reply("check")
+        self.worker.message.emit({"latest": {"quality": "valid"}})
+        self.reply("start")
+        for _ in range(3):
+            self.snapshot(missing=True)
+        self.assertEqual(self.pair.phase, "preparing")
+        self.assertIn("Idle Desired RPM", self.pair.readiness_summary)
+        self.assertEqual(self.pair.bundle.data["official_windows"], [])
+        self.assertEqual(self.worker.stop_calls, 0)
+        self.assertEqual([c[1] for c in self.bridge.calls], ["check", "start"])
+        self.assertTrue(self.recorded[0].is_file())
+
+    def test_timeout_keeps_setup_capture_and_manual_recheck_does_not_restart(self):
+        self.start()
+        self.reply("check")
+        self.worker.message.emit({"latest": {"quality": "valid"}})
+        self.reply("start")
+        self.snapshot(missing=True)
+        self.pair.readiness_deadline = 0
+        self.pair.poll_channels()
+        self.assertEqual(self.pair.phase, "readiness_blocked")
+        self.assertFalse(self.pair.probe_timer.isActive())
+        self.assertTrue(self.worker.running())
+        self.pair.recheck_channels()
+        self.admit()
+        self.assertEqual(self.pair.phase, "recording")
+        self.assertEqual(self.worker.stop_calls, 0)
+        self.assertEqual([c[1] for c in self.bridge.calls], ["check", "start"])
+
+    def test_lost_channel_closes_window_and_recovery_opens_another(self):
+        self.ready()
+        self.snapshot(missing=True)
+        self.assertEqual(self.pair.phase, "preparing")
+        self.assertIn("ended_utc", self.pair.bundle.data["official_windows"][0])
+        self.admit()
+        self.assertEqual(len(self.pair.bundle.data["official_windows"]), 2)
+        self.assertEqual(self.worker.stop_calls, 0)
+
+    def test_stale_scg_prevents_channel_admission_even_with_full_vcm_values(self):
+        self.start()
+        self.reply("check")
+        self.worker.message.emit({"latest": {"quality": "valid"}})
+        self.reply("start")
+        self.pair.last_scg_valid = 0
+        self.admit()
+        self.assertEqual(self.pair.phase, "preparing")
+        self.assertIn("SCG", self.pair.readiness_summary)
+
+    def test_probe_error_is_contained_without_stopping_data_capture(self):
+        self.ready()
+        self.pair.poll_channels()
+        self.probe.finish(code=-1)
+        self.assertEqual(self.pair.phase, "preparing")
+        self.assertTrue(self.worker.running())
+        self.assertEqual(self.worker.stop_calls, 0)
+
+    def test_csv_audit_can_reject_ui_readiness(self):
+        self.ready()
+        self.exporter.audit_result = {"ok": False, "never_populated": ["Idle Desired RPM"]}
+        self.pair.stop()
+        self.worker.finish()
+        self.reply("stop")
+        for name in ("vcm.hpl", "vcm.csv", "scg.csv"):
+            (self.pair.bundle.folder / name).write_text("test log")
+        self.reply("export")
+        self.exporter.finish()
+        self.assertEqual(self.pair.bundle.data["status"], "partial")
+        self.assertFalse(self.pair.bundle.data["vcm_csv_audit"]["ok"])
 
     def test_vcm_waits_for_first_scg_sample_and_files_share_folder(self):
         self.start()
@@ -101,7 +202,7 @@ class PairedTests(unittest.TestCase):
         self.assertEqual(self.bridge.calls[-1], ["-Action", "start", "-ScannerId", "123"])
         self.assertEqual(self.recorded[0].parent, self.pair.bundle.folder)
         self.reply("start")
-        self.assertEqual(self.pair.phase, "recording")
+        self.assertEqual(self.pair.phase, "preparing")
 
     def test_stop_waits_for_both_recorders_then_exports(self):
         self.ready()

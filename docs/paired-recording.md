@@ -9,6 +9,46 @@ log before starting.
 - **Stop both & export** (`Ctrl+Shift+E`) stops both recorders, saves the
   Scanner HPL, and exports both CSVs.
 - **Open session folder** opens the folder containing the current recording.
+- **Recheck channels** retries a blocked readiness check without restarting,
+  stopping, or changing either recorder's profile.
+
+## Channel readiness
+
+After both recorders start, the dashboard shows **Setup capture**. This preserves
+startup data while it checks every row of Scanner's configured Channels grid.
+It requires three complete snapshots, normally two seconds apart, plus recent
+valid SCG samples before marking an official test window. Zero RPM and constant
+states such as No are valid populated readings; they need not change to pass.
+Some values may require an engine start before they can populate. Readiness is
+about data availability, not engine temperature or permission to operate a vehicle.
+
+Missing values are listed by name. Checks stop after a 60-second admission limit;
+capture continues, with no official window. Resolve the channel problem and use
+**Recheck channels**, or stop/export the setup capture. The app never restarts
+Scanner, changes channels or clears a recording automatically to populate data.
+
+During an official window, a read-only check runs about every five seconds. If a
+field disappears, the window closes and admission checks resume. Recovery opens
+another window after three complete checks. All underlying recordings continue
+in the same files. A timeout again requires manual recheck. Stop & export remains
+available throughout. Checks run in a disposable process with a six-second limit.
+
+Displayed values cannot prove that an unchanged sensor value is fresh: Scanner's
+UI does not expose a per-field update timestamp. A channel name and visible value
+are therefore provisional evidence. After export, the app independently audits
+the actual VCM CSV for missing columns, fields that never populated, malformed
+rows and blanks after the first complete row. Failed or unavailable audit results
+mark the session partial rather than claiming complete data.
+
+The manifest stores expected channel names, readiness results, and host UTC/
+monotonic official-window markers. `vcm-coverage.json` stores actual CSV counts
+and its first complete row's file offset. Host readiness markers and CSV offsets
+are separate clock evidence, not an assumed exact alignment. CSV export retains
+the entire capture, including setup; it is not cropped to the marked windows.
+An official marker does not certify sensor accuracy or synchronization.
+
+Code updates do not hot-reload this behavior into an already running dashboard.
+Finish/save any existing session before reopening the app to use a new version.
 
 The shortcuts work while an SCG Logger window has focus. The buttons perform
 the same actions. VCM Scanner must already be running and connected; the app
@@ -24,6 +64,7 @@ Each run gets a new `sessions/paired-<date>-<time>-<id>/` folder:
 | `vcm.hpl` | Native Scanner recording |
 | `vcm.csv` | Scanner's entire-log CSV export, with gap interpolation disabled |
 | `session.json` | Action timestamps, export status, and any errors or missing files |
+| `vcm-coverage.json` | Exported channel population audit and first complete CSV offset |
 
 Both recorders receive commands from one button, but they have independent
 sampling clocks. SCG begins slightly earlier so it covers the Scanner start.
@@ -40,7 +81,7 @@ that log in Scanner. SCG data can still be exported from its database.
 Scanner automation runs in a separate process with a 90-second limit. A stuck
 Scanner dialog leaves the dashboard responsive. The helper targets the Scanner
 process chosen at start and never sends global keystrokes. Its commands are
-limited to recording, saving, and exporting.
+limited to recording, saving, exporting, and read-only channel-grid checks.
 
 ## Scanner filename workaround
 

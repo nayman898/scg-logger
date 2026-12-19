@@ -38,6 +38,11 @@ Scanner log before starting another paired session.
 See [paired recording](docs/paired-recording.md) for setup, recovery, timing
 limits, and the VCM filename-dialog workaround.
 
+Paired sessions first capture setup data and check every configured VCM field.
+Three complete checks mark the official test window; missing fields are listed
+by name. **Recheck channels** retries the check without restarting either log.
+Exports include a CSV coverage audit. Startup data is retained throughout.
+
 ## Recordings
 
 Start both asks for the tune version before recording, such as `v012`.

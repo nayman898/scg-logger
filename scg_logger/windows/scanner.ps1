@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('check','start','stop','export')][string]$Action,
+    [Parameter(Mandatory=$true)][ValidateSet('check','start','stop','export','channels')][string]$Action,
     [int]$ScannerId = 0,
     [string]$Folder = ''
 )
@@ -152,6 +152,34 @@ function File-Dialog([string]$Path) {
     } 'saved log file and closed save dialog')
 }
 
+function Channel-Snapshot {
+    # GridPattern exposes all configured rows, including rows below the viewport.
+    # Values can legitimately remain zero/No; no timestamp is exposed for them.
+    $panes = @($script:root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition) | Where-Object {
+        $_.Current.Name -match '^Channels(?::.*)?$' -and
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window
+    })
+    if ($panes.Count -ne 1) { throw 'Cannot identify the configured Channels pane.' }
+    $condition = New-Object System.Windows.Automation.PropertyCondition `
+        ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), `
+        ([System.Windows.Automation.ControlType]::DataGrid)
+    $grids = $panes[0].FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    if ($grids.Count -ne 1) { throw 'Cannot identify the channel grid.' }
+    $grid = $grids[0].GetCurrentPattern([System.Windows.Automation.GridPattern]::Pattern)
+    $count = $grid.Current.RowCount
+    if ($count -lt 1 -or $count -gt 512 -or $grid.Current.ColumnCount -ne 3) {
+        throw 'Unsupported or empty VCM channel grid.'
+    }
+    $rows = @(for ($i=0; $i -lt $count; $i++) {
+        $name = $grid.GetItem($i,1).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+        $value = $grid.GetItem($i,2).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+        if ([string]::IsNullOrWhiteSpace($name)) { throw 'A configured channel has no readable name.' }
+        @{ name=$name; value=$value; row=$i }
+    })
+    return $rows
+}
+
 try {
     $invoked = $null
     $processes = @(Get-Process -Name 'VCM Scanner' -ErrorAction SilentlyContinue)
@@ -161,13 +189,21 @@ try {
     # Process.MainWindowHandle can identify a menu shadow while a dropdown is open.
     $script:handle = [ScannerWindow]::MainWindow($script:process.Id)
     if ($script:handle -eq [IntPtr]::Zero) { throw 'VCM Scanner has no unique main window.' }
-    if ([ScannerWindow]::IsIconic($script:handle)) {
+    if ($Action -ne 'channels' -and [ScannerWindow]::IsIconic($script:handle)) {
         [void][ScannerWindow]::ShowWindowAsync($script:handle,9)
     }
     if (![ScannerWindow]::IsWindowEnabled($script:handle)) {
         throw 'Close the open VCM Scanner dialog, then try again.'
     }
     $script:root = [System.Windows.Automation.AutomationElement]::FromHandle($script:handle)
+    if ($Action -eq 'channels') {
+        # Read-only: never open menus, start/stop, switch profiles, or export here.
+        $rows = @(Channel-Snapshot)
+        @{scanner_action=$Action; ok=$true; scanner_pid=$script:process.Id;
+          channels=$rows; acknowledged_utc=[DateTime]::UtcNow.ToString('o')} |
+          ConvertTo-Json -Depth 5 -Compress
+        exit 0
+    }
     [void](Wait-For { Find-Control $script:root 'Vehicle' } 'Scanner menus')
     $state = Scanner-State
     switch ($Action) {
@@ -179,6 +215,8 @@ try {
             $hasLog = $close -and $close.Current.IsEnabled
             Collapse-Menu
             if ($hasLog) { throw 'Save and close the existing Scanner log before starting a paired session.' }
+            $rows = @(Channel-Snapshot)
+            $script:channelNames = @($rows | ForEach-Object { $_.name })
         }
         'start' {
             if ($state.recording -or !$state.connected -or !$state.can_start) { throw 'Scanner is not ready to start. No start command was sent.' }
@@ -219,7 +257,7 @@ try {
             if ((Get-Item -LiteralPath $native).Length -eq 0 -or (Get-Item -LiteralPath $csv).Length -eq 0) { throw 'A Scanner output file is empty.' }
         }
     }
-    @{ scanner_action=$Action; ok=$true; scanner_pid=$script:process.Id; invoked_utc=$invoked; acknowledged_utc=[DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress
+    @{ scanner_action=$Action; ok=$true; scanner_pid=$script:process.Id; invoked_utc=$invoked; channel_names=$script:channelNames; acknowledged_utc=[DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Depth 5 -Compress
 } catch {
     @{ scanner_action=$Action; ok=$false; detail=$_.Exception.Message; invoked_utc=$invoked; acknowledged_utc=[DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress
     exit 1
